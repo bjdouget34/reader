@@ -97,9 +97,9 @@ export async function open(record, container, hooks) {
   function turn(direction) {
     clearSelection();
     forgetSelection();
-    return animateTurn(direction, () => (
+    return animateTurn(direction, () => navigate(() => (
       direction === 'next' ? rendition.next() : rendition.prev()
-    ));
+    )));
   }
 
   // Touch and selection handling, registered inside each chapter document as it
@@ -158,6 +158,93 @@ export async function open(record, container, hooks) {
   });
 
 
+  // ------------------------------------------------------ keeping your place
+  //
+  // `position` is the first word of the page you last chose to be on, and only
+  // going somewhere -- a turn, a link, a jump -- may change it. Laying the same
+  // page out again (rotation, text size, the toolbar or player coming and
+  // going, reopening the book) must not.
+  //
+  // The distinction matters because epub.js can only show whole pages. Turn the
+  // tablet and the word you were at lands somewhere in the middle of a page
+  // that starts earlier. Take that page's start as the new position, which is
+  // what epub.js does left to itself, and turning back shows an earlier page
+  // again: each rotation slid you backwards until you hit the chapter's start.
+  let position = record.position || null;
+  let percent = record.percent || 0;
+
+  // True while what is on screen is `position` laid out afresh, so the page
+  // start epub.js reports is not somewhere the reader went.
+  let holding = !!position;
+
+  // The first word on the page showing. epub.js finds it by comparing boxes on
+  // screen, and the page-turn animation shifts those by a fraction of a pixel
+  // -- enough to skip the first word, or to answer with the start of a
+  // paragraph that began a page ago. So the shift is lifted while it measures;
+  // nothing is painted in between.
+  function pageStart() {
+    const { transition, transform } = container.style;
+    container.style.transition = 'none';
+    container.style.transform = 'none';
+    try {
+      return rendition.currentLocation()?.start?.cfi || null;
+    } catch {
+      return null;      // mid-teardown, or nothing on screen yet
+    } finally {
+      container.style.transform = transform;
+      container.style.transition = transition;
+    }
+  }
+
+  // Go somewhere, and make wherever that lands the new position. Read as soon
+  // as it lands rather than when epub.js gets round to reporting it, so that a
+  // rotation straight after a turn holds the new page and not the old one.
+  async function navigate(go) {
+    const result = await go();
+    holding = false;
+    const cfi = pageStart();
+    if (cfi) noteLocation(cfi);
+    return result;
+  }
+
+  // Show an exact, already known position, without rounding it to a page start.
+  function showPlace(cfi) {
+    position = cfi;
+    holding = true;
+    return reseat();
+  }
+
+  // Put the held position back on screen, measuring the text first. epub.js
+  // will not scroll past where it last thought the section ended, so without
+  // the measuring, text that has just grown leaves you pages short.
+  function reseat() {
+    try { rendition.views().forEach(view => view.expand()); } catch { /* not laid out yet */ }
+    return rendition.display(position);
+  }
+
+  // epub.js seats a freshly built section before it applies the text size and
+  // picture limits, and before the book's own fonts are in. Each of those can
+  // move the text along by pages, so take the place up again after them.
+  rendition.on('rendered', (section, view) => {
+    const again = () => {
+      if (!holding || rendition.getContents()[0] !== view.contents) return;
+      reseat().catch(() => { /* mid-teardown */ });
+    };
+    again();
+    const fonts = view.contents?.document?.fonts;
+    if (fonts?.status === 'loading') fonts.ready.then(again).catch(() => {});
+  });
+
+  function relayout() {
+    try {
+      const { width, height } = boxSize();
+      if (position) holding = true;
+      // The third argument is where to be afterwards; without it epub.js goes
+      // to the start of the page it last reported.
+      rendition.resize(width, height, position || undefined);
+    } catch { /* mid-teardown */ }
+  }
+
   // Start where we left off; no stored position means page one.
   await rendition.display(record.position || undefined);
   await book.ready;
@@ -175,9 +262,6 @@ export async function open(record, container, hooks) {
       })
       .catch(() => { /* percentages simply stay put */ });
   }
-
-  let position = record.position || null;
-  let percent = record.percent || 0;
 
   function report() {
     hooks.onProgress?.({
@@ -224,15 +308,14 @@ export async function open(record, container, hooks) {
   // sticks. Without this the animation quietly costs you your place.
   let settleTimer = null;
   rendition.on('relocated', (location) => {
-    noteLocation(location.start.cfi);
+    // Same place, new layout: keep it (and let the percentage catch up).
+    noteLocation(holding ? position : pageStart() || location.start.cfi);
 
     clearTimeout(settleTimer);
     settleTimer = setTimeout(() => {
-      try {
-        const settled = rendition.currentLocation();
-        const cfi = settled?.start?.cfi;
-        if (cfi && cfi !== position) noteLocation(cfi);
-      } catch { /* mid-teardown */ }
+      if (holding) return;
+      const cfi = pageStart();
+      if (cfi && cfi !== position) noteLocation(cfi);
     }, 420);
   });
 
@@ -246,12 +329,7 @@ export async function open(record, container, hooks) {
   document.addEventListener('keydown', onKey);
   rendition.on('keydown', onKey);
 
-  const onResize = debounce(() => {
-    try {
-      const { width, height } = boxSize();
-      rendition.resize(width, height);
-    } catch { /* mid-teardown */ }
-  }, 150);
+  const onResize = debounce(relayout, 150);
   window.addEventListener('resize', onResize);
 
   // Collapsing the toolbar changes the height of the box we render into
@@ -440,14 +518,14 @@ export async function open(record, container, hooks) {
   async function goTarget(target) {
     backStack.push({ cfi: position, label: positionLabel() });
     reportNav();
-    try { await rendition.display(target); } catch (err) { console.warn('could not open', target, err); }
+    try { await navigate(() => rendition.display(target)); } catch (err) { console.warn('could not open', target, err); }
   }
 
   async function goBack() {
     const previous = backStack.pop();
     reportNav();
     if (previous?.cfi) {
-      try { await rendition.display(previous.cfi); } catch { /* ignore */ }
+      try { await showPlace(previous.cfi); } catch { /* ignore */ }
     }
   }
 
@@ -469,12 +547,7 @@ export async function open(record, container, hooks) {
 
     // Belt and braces beside the ResizeObserver: something that changes the
     // size of the reading area can say so outright.
-    relayout() {
-      try {
-        const { width, height } = boxSize();
-        rendition.resize(width, height);
-      } catch { /* mid-teardown */ }
-    },
+    relayout,
 
     // Walk the spine a section at a time. Each section has to be parsed to be
     // searched, so results are reported in batches as they arrive rather than
@@ -603,20 +676,20 @@ export async function open(record, container, hooks) {
         },
         async goTo(word) {
           const cfi = cfiFor(word);
-          if (cfi) await rendition.display(cfi);
+          if (cfi) await navigate(() => rendition.display(cfi));
         },
       };
     },
 
     next: () => turn('next'),
     prev: () => turn('prev'),
-    goto: (href) => rendition.display(href),
+    goto: (href) => navigate(() => rendition.display(href)),
 
     setTheme(name) {
       rendition.themes.select(name);
       saveSettings({ theme: name });
       // epub.js does not reliably repaint the current page on a theme change.
-      if (position) rendition.display(position);
+      if (position) showPlace(position);
     },
 
     // The scale control means text size here, and page zoom in the PDF engine.
@@ -625,7 +698,7 @@ export async function open(record, container, hooks) {
       const next = clamp(loadSettings().fontSize + delta, 70, 240);
       saveSettings({ fontSize: next });
       rendition.themes.fontSize(next + '%');
-      if (position) rendition.display(position);
+      if (position) showPlace(position);
       return next + '%';
     },
 
