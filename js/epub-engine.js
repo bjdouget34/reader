@@ -167,8 +167,9 @@ export async function open(record, container, hooks) {
   //
   // The distinction matters because epub.js can only show whole pages. Turn the
   // tablet and the word you were at lands somewhere in the middle of a page
-  // that starts earlier. Take that page's start as the new position, which is
-  // what epub.js does left to itself, and turning back shows an earlier page
+  // that starts earlier. (alignTop, below, then moves the page to start there.)
+  // Take that page's start as the new position, which is what epub.js does left
+  // to itself, and turning back shows an earlier page
   // again: each rotation slid you backwards until you hit the chapter's start.
   let position = record.position || null;
   let percent = record.percent || 0;
@@ -233,12 +234,157 @@ export async function open(record, container, hooks) {
     } catch { /* a position from another edition, or mid-teardown */ }
   }
 
+  // Keep the held line at the top of the page, whatever shape the page is.
+  //
+  // Pages are cut from the start of a chapter, so on a page of another size
+  // the line would land wherever it happened to fall. A gap put in somewhere
+  // before it moves every later cut along; the right gap makes one fall just
+  // above the held line. It is styling and nothing else -- no text or element
+  // is added to the book -- so saved places and highlights still point where
+  // they did. It is never on show either: closeGap, below, sees to that.
+  //
+  // The gap cannot be worked out in one go, because how much of each page goes
+  // unused depends on what falls at its foot. So: move, look, correct. A page
+  // that will not line up (in a block the book insists on keeping in one piece,
+  // say) is left as it would otherwise be, with the line somewhere on it.
+  const GAP_STYLE = 'reader-top-gap';
+  const GAP_MARK = 'data-reader-gap';
+
+  // `at` is the block the gap goes above, or null for the top of the chapter.
+  function setGap(doc, px, at = null) {
+    const marked = doc.querySelector(`[${GAP_MARK}]`);
+    if (marked && (!px || marked !== at)) marked.removeAttribute(GAP_MARK);
+    let style = doc.getElementById(GAP_STYLE);
+    if (!px) { style?.remove(); return; }
+    if (!style) {
+      style = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style');
+      style.id = GAP_STYLE;
+      (doc.head || doc.documentElement).appendChild(style);
+    }
+    if (at && marked !== at) at.setAttribute(GAP_MARK, '');
+    const gap = at
+      ? `[${GAP_MARK}] { padding-top: ${px}px !important; }`
+      : `body::before { content: "" !important; display: block !important; float: none !important;
+           position: static !important; height: ${px}px !important; margin: 0 !important;
+           padding: 0 !important; border: 0 !important; }
+         body > :first-child, body > :first-child > :first-child,
+         body > :first-child > :first-child > :first-child { break-before: auto !important; }`;
+    // Let a page be cut at any line, or some lines could never be a first one.
+    style.textContent = `${gap} * { orphans: 1 !important; widows: 1 !important; }`;
+  }
+
+  // Where a gap may go, best first. From the top of the chapter every page
+  // before this one stays a full page, so paging back reads straight on. But a
+  // heading near the foot of a page moves in one lump, margins and all, and can
+  // jump the text clean over the spot wanted; then below the heading, and
+  // failing that the held line's own paragraph, where nothing can intervene.
+  function gapSites(doc, node) {
+    const isBlock = (el) => !/^(inline|contents|none)/.test(doc.defaultView.getComputedStyle(el).display);
+    let own = node.parentElement;
+    while (own && own !== doc.body && !isBlock(own)) own = own.parentElement;
+    if (!own || own === doc.body) return [null];
+
+    let below = null;
+    const heading = [...doc.querySelectorAll('h1, h2, h3, h4, h5, h6')]
+      .filter(h => h.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING && !h.contains(node))
+      .pop();
+    if (heading) {
+      below = [...doc.querySelectorAll(own.localName)]
+        .find(el => heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING && !el.contains(node));
+    }
+    return below && below !== own ? [null, below, own] : [null, own];
+  }
+
+  // The text has moved under a view that may not have changed size, which is
+  // the only time epub.js would redraw the highlights over it.
+  function remeasure() {
+    try {
+      rendition.views().forEach((view) => { view.expand(); view.pane?.render(); });
+    } catch { /* not laid out yet */ }
+  }
+
+  function alignTop() {
+    let doc = null;
+    try {
+      const g = pageGeometry();
+      const range = g?.contents.range(position);
+      doc = g?.contents.document;
+      const node = range?.startContainer;
+      if (node?.nodeType !== 3 || range.startOffset >= node.length) return;
+      range.setEnd(node, range.startOffset + 1);
+
+      const pageWidth = g.manager.layout.delta;
+      const body = g.contents.window.getComputedStyle(doc.body);
+      const above = parseFloat(body.paddingTop) || 0;
+      const height = doc.body.clientHeight - above - (parseFloat(body.paddingBottom) || 0);
+
+      const look = () => {
+        const box = range.getClientRects()[0];
+        if (!box) return null;
+        const page = Math.floor(inward(box) / pageWidth);
+        const first = firstCharOnPage(doc, -page * pageWidth, pageWidth)?.box;
+        return {
+          y: box.top - doc.body.getBoundingClientRect().top - above,
+          half: box.height / 2,
+          done: !!first && first.top < box.bottom && first.bottom > box.top,
+        };
+      };
+
+      const natural = look();
+      if (!natural || natural.done) return;
+      setGap(doc, 0);
+      const start = look();
+      if (start && !start.done) {
+        const all = doc.createRange();
+        all.selectNodeContents(doc.body);
+
+        const fits = (site) => {
+          let at = start;
+          let gap = 0;
+          for (let tries = 0; at && !at.done && tries < 6; tries++) {
+            // Aim the line half its height past the foot of the page: too low to
+            // fit there, so it starts the next, and the line before it does fit.
+            gap += (tries && at.y < height / 2 ? 0 : height) - at.y - at.half;
+            if (gap <= 0) gap += height;
+            if (gap >= height) gap -= height;
+            if (!(gap > 0 && gap < height)) return false;
+            setGap(doc, gap, site);
+            at = look();
+          }
+          // A first page with nothing but gap on it would be left out when
+          // epub.js measures the text, and the chapter's last page with it.
+          return !!at?.done && all.getBoundingClientRect().left < pageWidth - 1;
+        };
+        if (!gapSites(doc, node).some(fits)) setGap(doc, 0);
+      }
+      remeasure();
+    } catch {
+      try { setGap(doc, 0); remeasure(); } catch { /* mid-teardown */ }
+    }
+  }
+
+  // Having gone somewhere, close the gap up if it is on this page or a later
+  // one. There is nothing left for it to hold in place, and paging back to it
+  // would otherwise find a hole. What is above it, the top of this page
+  // included, does not move.
+  function closeGap() {
+    const g = pageGeometry();
+    const doc = g?.contents.document;
+    if (!doc?.getElementById(GAP_STYLE)) return;
+    const box = doc.querySelector(`[${GAP_MARK}]`)?.getClientRects()[0];
+    const left = box ? inward(box) + g.shift : -g.scroller.scrollLeft;
+    if (left < 0) return;
+    setGap(doc, 0);
+    remeasure();
+  }
+
   // Go somewhere, and make wherever that lands the new position. Read as soon
   // as it lands rather than when epub.js gets round to reporting it, so that a
   // rotation straight after a turn holds the new page and not the old one.
   async function navigate(go) {
     const result = await go();
     holding = false;
+    try { closeGap(); } catch { /* mid-teardown */ }
     const cfi = pageStart();
     if (cfi) noteLocation(cfi);
     return result;
@@ -255,9 +401,11 @@ export async function open(record, container, hooks) {
   // will not scroll past where it last thought the section ended, so without
   // the measuring, text that has just grown leaves you pages short.
   async function reseat() {
-    try { rendition.views().forEach(view => view.expand()); } catch { /* not laid out yet */ }
+    remeasure();
     await rendition.display(position);
-    if (holding) seat();
+    if (!holding) return;
+    alignTop();
+    seat();
   }
 
   // epub.js seats a freshly built section before it applies the text size and
