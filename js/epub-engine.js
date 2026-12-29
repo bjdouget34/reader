@@ -177,23 +177,60 @@ export async function open(record, container, hooks) {
   // start epub.js reports is not somewhere the reader went.
   let holding = !!position;
 
-  // The first word on the page showing. epub.js finds it by comparing boxes on
-  // screen, and the page-turn animation shifts those by a fraction of a pixel
-  // -- enough to skip the first word, or to answer with the start of a
-  // paragraph that began a page ago. So the shift is lifted while it measures;
-  // nothing is painted in between.
+  // What the page arithmetic below needs, or null for the layouts it does not
+  // cover (right-to-left, vertical, fixed pages), which are left to epub.js.
+  function pageGeometry() {
+    const manager = rendition.manager;
+    const contents = rendition.getContents()[0];
+    const iframe = contents?.window?.frameElement;
+    const scroller = container.querySelector('.epub-container');
+    if (!iframe || !scroller || manager?.layout?.name !== 'reflowable'
+        || manager.settings.axis !== 'horizontal' || manager.settings.direction === 'rtl') return null;
+    return {
+      manager, contents, scroller,
+      // Added to a position inside the book's frame, gives one across the page.
+      shift: iframe.getBoundingClientRect().left - scroller.getBoundingClientRect().left,
+    };
+  }
+
+  // The first character on the page showing, as a CFI. epub.js has its own
+  // answer, but it goes astray in any paragraph broken up by italics, links or
+  // the page markers most published books carry: it can name the start of that
+  // run of text, a page or more back. Holding on to that is losing your place.
   function pageStart() {
-    const { transition, transform } = container.style;
-    container.style.transition = 'none';
-    container.style.transform = 'none';
     try {
+      const g = pageGeometry();
+      const at = g && firstCharOnPage(g.contents.document, g.shift, g.scroller.clientWidth);
+      if (at) {
+        const range = g.contents.document.createRange();
+        range.setStart(at.node, at.offset);
+        range.collapse(true);
+        const cfi = g.contents.cfiFromRange(range);
+        if (cfi) return String(cfi);
+      }
+      // A page with no text on it, such as a picture.
       return rendition.currentLocation()?.start?.cfi || null;
     } catch {
       return null;      // mid-teardown, or nothing on screen yet
-    } finally {
-      container.style.transform = transform;
-      container.style.transition = transition;
     }
+  }
+
+  // Make sure the page showing is the one holding `position`. epub.js looks a
+  // couple of characters to either side of it, which near a page edge can be
+  // the page before.
+  function seat() {
+    try {
+      const g = pageGeometry();
+      const range = g?.contents.range(position);
+      if (!range) return;
+      const { startContainer: node, startOffset: from } = range;
+      if (range.collapsed && node.nodeType === 3 && from < node.length) range.setEnd(node, from + 1);
+      const box = range.getClientRects()[0];
+      if (!box) return;
+      const page = g.manager.layout.delta;
+      const left = Math.floor((inward(box) + g.shift + g.scroller.scrollLeft) / page) * page;
+      if (left >= 0 && left !== g.scroller.scrollLeft) g.manager.scrollTo(left, 0, true);
+    } catch { /* a position from another edition, or mid-teardown */ }
   }
 
   // Go somewhere, and make wherever that lands the new position. Read as soon
@@ -217,9 +254,10 @@ export async function open(record, container, hooks) {
   // Put the held position back on screen, measuring the text first. epub.js
   // will not scroll past where it last thought the section ended, so without
   // the measuring, text that has just grown leaves you pages short.
-  function reseat() {
+  async function reseat() {
     try { rendition.views().forEach(view => view.expand()); } catch { /* not laid out yet */ }
-    return rendition.display(position);
+    await rendition.display(position);
+    if (holding) seat();
   }
 
   // epub.js seats a freshly built section before it applies the text size and
@@ -839,6 +877,57 @@ function firstVisibleIndex(words, iframe, view) {
     if (frame.left + box.left >= view.left - 2) hi = mid; else lo = mid + 1;
   }
   return Math.min(lo, words.length - 1);
+}
+
+// A point just inside a box's left edge: a box sitting exactly on a page
+// boundary can measure a hair to either side of it.
+const inward = (box) => box.left + Math.min(box.width / 2, 3);
+
+// The first character on the page showing, as { node, offset }, or null when
+// the page has no text. `shift` turns a position inside the frame into one
+// across the page. Later text is never on an earlier page, so both the run of
+// text and the character within it can be found by halving.
+function firstCharOnPage(doc, shift, pageWidth) {
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) if (/\S/.test(walker.currentNode.nodeValue)) nodes.push(walker.currentNode);
+
+  const range = doc.createRange();
+  const reaches = (node) => {       // does any of it lie on this page or later?
+    range.selectNodeContents(node);
+    const box = range.getBoundingClientRect();
+    if (!box.width && !box.height) return null;      // hidden: says nothing
+    return box.right + shift > 1;
+  };
+  const charBox = (node, i) => {
+    range.setStart(node, i);
+    range.setEnd(node, i + 1);
+    return range.getClientRects()[0] || null;
+  };
+
+  let lo = 0, hi = nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    let j = mid, answer = reaches(nodes[j]);
+    while (answer === null && j + 1 < hi) answer = reaches(nodes[++j]);
+    if (answer === false) lo = j + 1; else hi = mid;
+  }
+
+  for (let n = lo; n < nodes.length; n++) {
+    const node = nodes[n];
+    const text = node.nodeValue;
+    let from = 0, to = text.length, found = null;
+    while (from < to) {
+      const mid = (from + to) >> 1;
+      let j = mid, box = null;
+      // Spaces at a line's end have no box of their own; use the next letter.
+      while (j < to && !(/\S/.test(text[j]) && (box = charBox(node, j)))) j++;
+      if (!box) { to = mid; continue; }
+      if (inward(box) + shift >= 0) { found = { node, offset: j, box }; to = mid; } else from = j + 1;
+    }
+    if (found) return inward(found.box) + shift < pageWidth ? found : null;
+  }
+  return null;
 }
 
 // Notes come out of the book's own markup, so keep the inline formatting that
