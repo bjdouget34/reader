@@ -10,7 +10,7 @@
 //
 // Bump CACHE when you change the file list, or the old cache lingers.
 
-const CACHE = 'my-reader-v30';
+const CACHE = 'my-reader-v31';
 
 const CORE = [
   './',

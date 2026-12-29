@@ -29,6 +29,10 @@ library. The `node_modules` directory here exists solely to re-vendor pdf.js
   so reopening restores the scroll itself and survives a zoom or a rotation in
   between. A bare page number saved by an older build still reads correctly, as
   the top of that page.
+- The top line stays the top line. Turn the tablet, change the text size or hide
+  the toolbar and the page is re-cut to start at the same line, rather than
+  wherever that line happens to fall. (Lines are longer sideways, so it may not
+  be the same first word.)
 - Library with covers and progress, most recently read first.
 - Six colour themes, picked from a dropdown in the toolbar: light, sepia,
   dark, amber on black, green on black, and high contrast. PDFs cannot be
